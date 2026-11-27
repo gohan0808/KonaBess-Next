@@ -1,6 +1,7 @@
 name: Android Build & Pre-Release
 
 on:
+  workflow_dispatch: # 允许在 GitHub Actions 页面手动触发
   push:
     branches: [ main, master, develop ]
   pull_request:
@@ -46,8 +47,9 @@ jobs:
         BEFORE="${{ github.event.before }}"
         AFTER="${{ github.event.after }}"
         
+        # 手动触发时 BEFORE 为空，会自动走此分支抓取最近 10 条提交
         if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
-          echo "Full history or new branch detected. Fetching last 10 commits."
+          echo "Full history, new branch, or manual dispatch detected. Fetching last 10 commits."
           CHANGELOG=$(git log --pretty=format:"* %s (%h)" -n 10)
         else
           echo "Comparing $BEFORE to $AFTER"
@@ -60,7 +62,7 @@ jobs:
         echo "EOF" >> $GITHUB_OUTPUT
 
     - name: Decode Keystore
-      if: github.event_name == 'push'
+      if: github.event_name != 'pull_request'
       run: |
         if [ ! -z "${{ secrets.SIGNING_KEY }}" ]; then
           echo "${{ secrets.SIGNING_KEY }}" | base64 -d > ${{ github.workspace }}/keystore.jks
@@ -70,7 +72,7 @@ jobs:
         fi
 
     - name: Build Release APK
-      if: github.event_name == 'push'
+      if: github.event_name != 'pull_request'
       run: |
         if [ ! -z "${{ secrets.SIGNING_KEY }}" ]; then
           echo "Building with release keystore..."
@@ -104,7 +106,6 @@ jobs:
         
         echo "Renaming APKs with version: $VERSION"
         
-        # Function to process APKs
         process_apks() {
           local dir=$1
           local type=$2
@@ -113,16 +114,11 @@ jobs:
             find "$dir" -name "*.apk" -type f | while read file; do
               filename=$(basename "$file")
               
-              # Extract ABI if present (simple heuristic based on standard Gradle output)
-              # Standard output often: app-arm64-v8a-release.apk, app-release.apk, etc.
-              # Or KonaBess-Next-release.apk depending on build.gradle configuration
-              
-              # We will try to parse the ABI from the filename or default to 'universal'
               abi="universal"
               if [[ "$filename" == *"arm64-v8a"* ]]; then abi="arm64-v8a"; fi
               if [[ "$filename" == *"armeabi-v7a"* ]]; then abi="armeabi-v7a"; fi
               if [[ "$filename" == *"x86_64"* ]]; then abi="x86_64"; fi
-              if [[ "$filename" == *"x86"* ]]; then abi="x86"; fi
+              if [[ "$filename" == *"x86"* && "$filename" != *"x86_64"* ]]; then abi="x86"; fi
               
               new_name="KonaBessNext-v${VERSION}-${abi}-${type}.apk"
               mv "$file" "$(dirname "$file")/$new_name"
@@ -132,13 +128,13 @@ jobs:
         }
         
         process_apks "app/build/outputs/apk/debug" "debug"
-        if [ "${{ github.event_name }}" == "push" ]; then
+        if [ "${{ github.event_name }}" != "pull_request" ]; then
           process_apks "app/build/outputs/apk/release" "release"
         fi
 
     - name: VirusTotal Scan
       id: virustotal
-      if: github.event_name == 'push'
+      if: github.event_name != 'pull_request'
       uses: crazy-max/ghaction-virustotal@v4
       with:
         vt_api_key: ${{ secrets.VT_API_KEY }}
@@ -148,7 +144,7 @@ jobs:
 
     - name: Parse VirusTotal Results
       id: vt_parsed
-      if: github.event_name == 'push' && steps.virustotal.outputs.analysis != ''
+      if: github.event_name != 'pull_request' && steps.virustotal.outputs.analysis != ''
       shell: bash
       run: |
         ANALYSIS="${{ steps.virustotal.outputs.analysis }}"
@@ -156,18 +152,15 @@ jobs:
         REPO="${{ github.repository }}"
         TAG="v${VERSION}"
         
-        # Initialize table header
         TABLE="| Type | Architecture | Size | Download | VirusTotal |\n"
         TABLE+="|------|--------------|------|----------|------------|\n"
         
-        # Parse each entry
         IFS=',' read -ra ENTRIES <<< "$ANALYSIS"
         for entry in "${ENTRIES[@]}"; do
           FILEPATH=$(echo "$entry" | cut -d'=' -f1)
           URL=$(echo "$entry" | cut -d'=' -f2-)
           FILENAME=$(basename "$FILEPATH")
           
-          # Get file size
           if [ -f "$FILEPATH" ]; then
             SIZE_BYTES=$(stat -c%s "$FILEPATH" 2>/dev/null || stat -f%z "$FILEPATH" 2>/dev/null || echo "0")
             SIZE_MB=$(echo "scale=2; $SIZE_BYTES / 1048576" | bc)
@@ -176,20 +169,17 @@ jobs:
             SIZE="N/A"
           fi
           
-          # Determine type (Release/Debug)
           TYPE="Debug"
           if [[ "$FILENAME" == *"-release"* ]]; then
             TYPE="Release"
           fi
           
-          # Extract architecture
           ARCH="universal"
           if [[ "$FILENAME" == *"arm64-v8a"* ]]; then ARCH="arm64-v8a"; fi
           if [[ "$FILENAME" == *"armeabi-v7a"* ]]; then ARCH="armeabi-v7a"; fi
           if [[ "$FILENAME" == *"x86_64"* ]]; then ARCH="x86_64"; fi
           if [[ "$FILENAME" == *"x86"* && "$FILENAME" != *"x86_64"* ]]; then ARCH="x86"; fi
           
-          # Generate download URL
           DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}/${FILENAME}"
           
           TABLE+="| $TYPE | $ARCH | $SIZE | [Download]($DOWNLOAD_URL) | [Scan]($URL) |\n"
@@ -200,7 +190,7 @@ jobs:
         echo "EOF" >> $GITHUB_OUTPUT
 
     - name: Create Release
-      if: github.event_name == 'push'
+      if: github.event_name != 'pull_request'
       uses: softprops/action-gh-release@v3
       with:
         tag_name: "v${{ steps.version.outputs.version }}"
