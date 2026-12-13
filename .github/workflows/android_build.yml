@@ -2,10 +2,6 @@ name: Android Build & Pre-Release
 
 on:
   workflow_dispatch: # 允许在 GitHub Actions 页面手动触发
-  push:
-    branches: [ main, master, develop ]
-  pull_request:
-    branches: [ main, master ]
 
 permissions:
   contents: write
@@ -26,10 +22,11 @@ jobs:
       with:
         java-version: '21'
         distribution: 'temurin'
-        cache: gradle
 
-    - name: Grant execute permission for gradlew
-      run: chmod +x gradlew
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@v6
+      with:
+          gradle-version: '9.5.1'
 
     - name: Generate Version Name
       id: version
@@ -79,7 +76,7 @@ jobs:
       run: |
         if [ ! -z "${{ secrets.SIGNING_KEY }}" ]; then
           echo "Building with release keystore..."
-          ./gradlew assembleRelease \
+          gradlew assembleRelease \
             -PciVersionName="${{ steps.version.outputs.version }}" \
             -PciVersionCode="${{ steps.version.outputs.code }}" \
             -Pandroid.injected.signing.store.file=${{ github.workspace }}/keystore.jks \
@@ -89,7 +86,7 @@ jobs:
             --stacktrace
         else
           echo "Using debug signing for release build."
-          ./gradlew assembleRelease \
+          gradlew assembleRelease \
             -PciVersionName="${{ steps.version.outputs.version }}" \
             -PciVersionCode="${{ steps.version.outputs.code }}" \
             -Pandroid.injected.signing.store.file=$HOME/.android/debug.keystore \
@@ -100,7 +97,7 @@ jobs:
         fi
 
     - name: Build Debug APK
-      run: ./gradlew assembleDebug -PciVersionName="${{ steps.version.outputs.version }}" -PciVersionCode="${{ steps.version.outputs.code }}" --stacktrace
+      run: gradlew assembleDebug -PciVersionName="${{ steps.version.outputs.version }}" -PciVersionCode="${{ steps.version.outputs.code }}" --stacktrace
 
     - name: Rename APKs
       run: |
