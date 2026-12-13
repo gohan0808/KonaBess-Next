@@ -39,13 +39,14 @@ jobs:
           trap 'rm -rf "$TMP_WORK"' EXIT
 
           # ==========================================
-          # 1. 从 Magisk 官方最新 Release 提取 arm64 magiskboot
+          # 1. 使用认证的 GitHub API / gh CLI 提取最新 arm64 magiskboot
           # ==========================================
           echo "=== Fetching latest Magisk release for magiskboot ==="
-          MAGISK_URL=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
-            | python3 -c "import sys, json; assets = json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if a['name'].endswith('.apk')))")
-          echo "Downloading: $MAGISK_URL"
-          curl -fsSL -o "$TMP_WORK/magisk.apk" "$MAGISK_URL"
+          GH_TOKEN="${{ secrets.GITHUB_TOKEN }}" gh release download \
+            --repo topjohnwu/Magisk \
+            --pattern "*.apk" \
+            --output "$TMP_WORK/magisk.apk"
+
           unzip -p "$TMP_WORK/magisk.apk" "lib/arm64-v8a/libmagiskboot.so" > "$ASSETS_DIR/magiskboot"
           chmod 755 "$ASSETS_DIR/magiskboot"
 
