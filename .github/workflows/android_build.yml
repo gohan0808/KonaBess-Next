@@ -12,240 +12,299 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v6
-      with:
-        fetch-depth: 0
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
-    - name: Set up JDK 21
-      uses: actions/setup-java@v5
-      with:
-        java-version: '21'
-        distribution: 'temurin'
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: 'temurin'
 
-    - name: Setup Gradle
-      uses: gradle/actions/setup-gradle@v6
-      with:
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK (for cross-compiling arm64 dtc)
+        run: sdkmanager "ndk;27.3.13750724"
+
+      - name: Fetch magiskboot and cross-compile arm64 dtc into assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSETS_DIR="${{ github.workspace }}/app/src/main/assets"
+          mkdir -p "$ASSETS_DIR"
+          TMP_WORK=$(mktemp -d)
+          trap 'rm -rf "$TMP_WORK"' EXIT
+
+          # ==========================================
+          # 1. 从 Magisk 官方最新 Release 提取 arm64 magiskboot
+          # ==========================================
+          echo "=== Fetching latest Magisk release for magiskboot ==="
+          MAGISK_URL=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
+            | python3 -c "import sys, json; assets = json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if a['name'].endswith('.apk')))")
+          echo "Downloading: $MAGISK_URL"
+          curl -fsSL -o "$TMP_WORK/magisk.apk" "$MAGISK_URL"
+          unzip -p "$TMP_WORK/magisk.apk" "lib/arm64-v8a/libmagiskboot.so" > "$ASSETS_DIR/magiskboot"
+          chmod 755 "$ASSETS_DIR/magiskboot"
+
+          # ==========================================
+          # 2. 使用 Android NDK 静态交叉编译 arm64 dtc
+          # ==========================================
+          echo "=== Cross-compiling arm64 dtc using Android NDK ==="
+          sudo apt-get update && sudo apt-get install -y flex bison
+          git clone --depth=1 https://git.kernel.org/pub/scm/utils/dtc/dtc.git "$TMP_WORK/dtc-src"
+
+          NDK_BIN="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC="$NDK_BIN/aarch64-linux-android29-clang"
+          export AR="$NDK_BIN/llvm-ar"
+          export STRIP="$NDK_BIN/llvm-strip"
+
+          # 仅编译核心 dtc 目标（禁用 libfdt 共享库与 Python/YAML 依赖，静态链接）
+          make -C "$TMP_WORK/dtc-src" dtc \
+            CC="$CC" \
+            AR="$AR" \
+            NO_PYTHON=1 \
+            NO_YAML=1 \
+            STATIC_BUILD=1 \
+            LDFLAGS="-static" \
+            -j$(nproc)
+
+          "$STRIP" "$TMP_WORK/dtc-src/dtc"
+          cp "$TMP_WORK/dtc-src/dtc" "$ASSETS_DIR/dtc"
+          chmod 755 "$ASSETS_DIR/dtc"
+
+          # ==========================================
+          # 3. 校验产物架构（确认为 ARM aarch64）
+          # ==========================================
+          echo "=== Verifying staged binaries in $ASSETS_DIR ==="
+          file "$ASSETS_DIR/magiskboot" "$ASSETS_DIR/dtc"
+          ls -lh "$ASSETS_DIR/magiskboot" "$ASSETS_DIR/dtc"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
           gradle-version: '9.5.1'
 
-    - name: Generate Version Name
-      id: version
-      run: |
-        VERSION_NAME=$(date +'%Y.%m.%d.%H.%M.%S')
-        VERSION_CODE=$(date +'%s')
-        echo "Generated Version: $VERSION_NAME Code: $VERSION_CODE"
-        echo "version=$VERSION_NAME" >> $GITHUB_OUTPUT
-        echo "code=$VERSION_CODE" >> $GITHUB_OUTPUT
+      - name: Generate Version Name
+        id: version
+        run: |
+          VERSION_NAME=$(date +'%Y.%m.%d.%H.%M.%S')
+          VERSION_CODE=$(date +'%s')
+          echo "Generated Version: $VERSION_NAME Code: $VERSION_CODE"
+          echo "version=$VERSION_NAME" >> $GITHUB_OUTPUT
+          echo "code=$VERSION_CODE" >> $GITHUB_OUTPUT
 
-    - name: Generate Changelog
-      id: changelog
-      shell: bash
-      run: |
-        set -e
-        echo "Generating changelog..."
-        
-        BEFORE="${{ github.event.before }}"
-        AFTER="${{ github.event.after }}"
-        
-        # 手动触发时 BEFORE 为空，会自动走此分支抓取最近 10 条提交
-        if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
-          echo "Full history, new branch, or manual dispatch detected. Fetching last 10 commits."
-          CHANGELOG=$(git log --pretty=format:"* %s (%h)" -n 10)
-        else
-          echo "Comparing $BEFORE to $AFTER"
-          CHANGELOG=$(git log --pretty=format:"* %s (%h)" $BEFORE..$AFTER)
-        fi
-        
-        # Output to GITHUB_OUTPUT with multi-line support
-        echo "changelog<<EOF" >> $GITHUB_OUTPUT
-        echo "$CHANGELOG" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
-
-    - name: Decode Keystore
-      if: github.event_name != 'pull_request'
-      run: |
-        if [ ! -z "${{ secrets.SIGNING_KEY }}" ]; then
-          echo "${{ secrets.SIGNING_KEY }}" | base64 -d > ${{ github.workspace }}/keystore.jks
-          echo "Keystore decoded successfully."
-        else
-          echo "No SIGNING_KEY secret found. Release build might be unsigned."
-        fi
-
-    - name: Build Release APK
-      if: github.event_name != 'pull_request'
-      run: |
-        if [ ! -z "${{ secrets.SIGNING_KEY }}" ]; then
-          echo "Building with release keystore..."
-          gradlew assembleRelease \
-            -PciVersionName="${{ steps.version.outputs.version }}" \
-            -PciVersionCode="${{ steps.version.outputs.code }}" \
-            -Pandroid.injected.signing.store.file=${{ github.workspace }}/keystore.jks \
-            -Pandroid.injected.signing.store.password=${{ secrets.KEY_STORE_PASSWORD }} \
-            -Pandroid.injected.signing.key.alias=${{ secrets.KEY_ALIAS }} \
-            -Pandroid.injected.signing.key.password=${{ secrets.KEY_PASSWORD }} \
-            --stacktrace
-        else
-          echo "Using debug signing for release build."
-          gradlew assembleRelease \
-            -PciVersionName="${{ steps.version.outputs.version }}" \
-            -PciVersionCode="${{ steps.version.outputs.code }}" \
-            -Pandroid.injected.signing.store.file=$HOME/.android/debug.keystore \
-            -Pandroid.injected.signing.store.password=android \
-            -Pandroid.injected.signing.key.alias=androiddebugkey \
-            -Pandroid.injected.signing.key.password=android \
-            --stacktrace
-        fi
-
-    - name: Build Debug APK
-      run: gradlew assembleDebug -PciVersionName="${{ steps.version.outputs.version }}" -PciVersionCode="${{ steps.version.outputs.code }}" --stacktrace
-
-    - name: Rename APKs
-      run: |
-        set -e
-        VERSION="${{ steps.version.outputs.version }}"
-        
-        echo "Renaming APKs with version: $VERSION"
-        
-        process_apks() {
-          local dir=$1
-          local type=$2
+      - name: Generate Changelog
+        id: changelog
+        shell: bash
+        run: |
+          set -e
+          echo "Generating changelog..."
           
-          if [ -d "$dir" ]; then
-            find "$dir" -name "*.apk" -type f | while read file; do
-              filename=$(basename "$file")
-              
-              abi="universal"
-              if [[ "$filename" == *"arm64-v8a"* ]]; then abi="arm64-v8a"; fi
-              if [[ "$filename" == *"armeabi-v7a"* ]]; then abi="armeabi-v7a"; fi
-              if [[ "$filename" == *"x86_64"* ]]; then abi="x86_64"; fi
-              if [[ "$filename" == *"x86"* && "$filename" != *"x86_64"* ]]; then abi="x86"; fi
-              
-              new_name="KonaBessNext-v${VERSION}-${abi}-${type}.apk"
-              mv "$file" "$(dirname "$file")/$new_name"
-              echo "Renamed $filename -> $new_name"
-            done
-          fi
-        }
-        
-        process_apks "app/build/outputs/apk/debug" "debug"
-        if [ "${{ github.event_name }}" != "pull_request" ]; then
-          process_apks "app/build/outputs/apk/release" "release"
-        fi
-
-    - name: VirusTotal Scan
-      id: virustotal
-      if: github.event_name != 'pull_request'
-      uses: crazy-max/ghaction-virustotal@v4
-      with:
-        vt_api_key: ${{ secrets.VT_API_KEY }}
-        files: |
-          app/build/outputs/apk/release/*.apk
-          app/build/outputs/apk/debug/*.apk
-
-    - name: Parse VirusTotal Results
-      id: vt_parsed
-      if: github.event_name != 'pull_request' && steps.virustotal.outputs.analysis != ''
-      shell: bash
-      run: |
-        ANALYSIS="${{ steps.virustotal.outputs.analysis }}"
-        VERSION="${{ steps.version.outputs.version }}"
-        REPO="${{ github.repository }}"
-        TAG="v${VERSION}"
-        
-        TABLE="| Type | Architecture | Size | Download | VirusTotal |\n"
-        TABLE+="|------|--------------|------|----------|------------|\n"
-        
-        IFS=',' read -ra ENTRIES <<< "$ANALYSIS"
-        for entry in "${ENTRIES[@]}"; do
-          FILEPATH=$(echo "$entry" | cut -d'=' -f1)
-          URL=$(echo "$entry" | cut -d'=' -f2-)
-          FILENAME=$(basename "$FILEPATH")
+          BEFORE="${{ github.event.before }}"
+          AFTER="${{ github.event.after }}"
           
-          if [ -f "$FILEPATH" ]; then
-            SIZE_BYTES=$(stat -c%s "$FILEPATH" 2>/dev/null || stat -f%z "$FILEPATH" 2>/dev/null || echo "0")
-            SIZE_MB=$(echo "scale=2; $SIZE_BYTES / 1048576" | bc)
-            SIZE="${SIZE_MB} MB"
+          # 手动触发时 BEFORE 为空，会自动走此分支抓取最近 10 条提交
+          if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+            echo "Full history, new branch, or manual dispatch detected. Fetching last 10 commits."
+            CHANGELOG=$(git log --pretty=format:"* %s (%h)" -n 10)
           else
-            SIZE="N/A"
+            echo "Comparing $BEFORE to $AFTER"
+            CHANGELOG=$(git log --pretty=format:"* %s (%h)" $BEFORE..$AFTER)
           fi
           
-          TYPE="Debug"
-          if [[ "$FILENAME" == *"-release"* ]]; then
-            TYPE="Release"
+          # Output to GITHUB_OUTPUT with multi-line support
+          echo "changelog<<EOF" >> $GITHUB_OUTPUT
+          echo "$CHANGELOG" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Decode Keystore
+        if: github.event_name != 'pull_request'
+        run: |
+          if [ ! -z "${{ secrets.SIGNING_KEY }}" ]; then
+            echo "${{ secrets.SIGNING_KEY }}" | base64 -d > ${{ github.workspace }}/keystore.jks
+            echo "Keystore decoded successfully."
+          else
+            echo "No SIGNING_KEY secret found. Release build might be unsigned."
           fi
-          
-          ARCH="universal"
-          if [[ "$FILENAME" == *"arm64-v8a"* ]]; then ARCH="arm64-v8a"; fi
-          if [[ "$FILENAME" == *"armeabi-v7a"* ]]; then ARCH="armeabi-v7a"; fi
-          if [[ "$FILENAME" == *"x86_64"* ]]; then ARCH="x86_64"; fi
-          if [[ "$FILENAME" == *"x86"* && "$FILENAME" != *"x86_64"* ]]; then ARCH="x86"; fi
-          
-          DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}/${FILENAME}"
-          
-          TABLE+="| $TYPE | $ARCH | $SIZE | [Download]($DOWNLOAD_URL) | [Scan]($URL) |\n"
-        done
-        
-        echo "table<<EOF" >> $GITHUB_OUTPUT
-        echo -e "$TABLE" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
 
-    - name: Create Release
-      if: github.event_name != 'pull_request'
-      uses: softprops/action-gh-release@v3
-      with:
-        tag_name: "v${{ steps.version.outputs.version }}"
-        name: "Build ${{ steps.version.outputs.version }}"
-        body: |
-          > [!WARNING]
-          > **UNSTABLE PRE-RELEASE**
-          >
-          > This build is currently unstable and likely contains bugs.
-          >
-          > **Critical Notice**:
-          > * Experimental features may not function as intended.
-          > * Please immediately report any issues on the [GitHub Repository](https://github.com/KonaBess-Next/KonaBess-Next/issues).
+      - name: Build Release APK
+        if: github.event_name != 'pull_request'
+        run: |
+          if [ ! -z "${{ secrets.SIGNING_KEY }}" ]; then
+            echo "Building with release keystore..."
+            gradle assembleRelease \
+              -PciVersionName="${{ steps.version.outputs.version }}" \
+              -PciVersionCode="${{ steps.version.outputs.code }}" \
+              -Pandroid.injected.signing.store.file=${{ github.workspace }}/keystore.jks \
+              -Pandroid.injected.signing.store.password=${{ secrets.KEY_STORE_PASSWORD }} \
+              -Pandroid.injected.signing.key.alias=${{ secrets.KEY_ALIAS }} \
+              -Pandroid.injected.signing.key.password=${{ secrets.KEY_PASSWORD }} \
+              --stacktrace
+          else
+            echo "Using debug signing for release build."
+            gradle assembleRelease \
+              -PciVersionName="${{ steps.version.outputs.version }}" \
+              -PciVersionCode="${{ steps.version.outputs.code }}" \
+              -Pandroid.injected.signing.store.file=$HOME/.android/debug.keystore \
+              -Pandroid.injected.signing.store.password=android \
+              -Pandroid.injected.signing.key.alias=androiddebugkey \
+              -Pandroid.injected.signing.key.password=android \
+              --stacktrace
+          fi
 
-          ## Build Information
-          
-          | Property | Value |
-          |----------|-------|
-          | Version | `${{ steps.version.outputs.version }}` |
-          | Branch | `${{ github.ref_name }}` |
-          | Commit | [`${{ github.sha }}`](https://github.com/${{ github.repository }}/commit/${{ github.sha }}) |
-          
-          ---
-          
-          ## Changelog
-          
-          ${{ steps.changelog.outputs.changelog }}
-          
-          ---
-          
-          ## Downloads and Security Scan
-          
-          ${{ steps.vt_parsed.outputs.table }}
-          
-          ---
-          
-          Built automatically by GitHub Actions
-        draft: false
-        prerelease: true
-        files: |
-          app/build/outputs/apk/debug/*.apk
-          app/build/outputs/apk/release/*.apk
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build Debug APK
+        run: gradle assembleDebug -PciVersionName="${{ steps.version.outputs.version }}" -PciVersionCode="${{ steps.version.outputs.code }}" --stacktrace
 
-    - name: Upload Artifacts
-      uses: actions/upload-artifact@v7
-      with:
-        name: build-artifacts
-        path: |
-          app/build/outputs/apk/debug/*.apk
-          app/build/outputs/apk/release/*.apk
-        retention-days: 90
-        if-no-files-found: ignore
+      - name: Rename APKs
+        run: |
+          set -e
+          VERSION="${{ steps.version.outputs.version }}"
+          
+          echo "Renaming APKs with version: $VERSION"
+          
+          process_apks() {
+            local dir=$1
+            local type=$2
+            
+            if [ -d "$dir" ]; then
+              find "$dir" -name "*.apk" -type f | while read file; do
+                filename=$(basename "$file")
+                
+                abi="universal"
+                if [[ "$filename" == *"arm64-v8a"* ]]; then abi="arm64-v8a"; fi
+                if [[ "$filename" == *"armeabi-v7a"* ]]; then abi="armeabi-v7a"; fi
+                if [[ "$filename" == *"x86_64"* ]]; then abi="x86_64"; fi
+                if [[ "$filename" == *"x86"* && "$filename" != *"x86_64"* ]]; then abi="x86"; fi
+                
+                new_name="KonaBessNext-v${VERSION}-${abi}-${type}.apk"
+                mv "$file" "$(dirname "$file")/$new_name"
+                echo "Renamed $filename -> $new_name"
+              done
+            fi
+          }
+          
+          process_apks "app/build/outputs/apk/debug" "debug"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            process_apks "app/build/outputs/apk/release" "release"
+          fi
 
-    - name: Cleanup Keystore
-      if: always()
-      run: rm -f ${{ github.workspace }}/keystore.jks
+      - name: VirusTotal Scan
+        id: virustotal
+        if: github.event_name != 'pull_request'
+        uses: crazy-max/ghaction-virustotal@v4
+        with:
+          vt_api_key: ${{ secrets.VT_API_KEY }}
+          files: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/apk/debug/*.apk
+
+      - name: Parse VirusTotal Results
+        id: vt_parsed
+        if: github.event_name != 'pull_request' && steps.virustotal.outputs.analysis != ''
+        shell: bash
+        run: |
+          ANALYSIS="${{ steps.virustotal.outputs.analysis }}"
+          VERSION="${{ steps.version.outputs.version }}"
+          REPO="${{ github.repository }}"
+          TAG="v${VERSION}"
+          
+          TABLE="| Type | Architecture | Size | Download | VirusTotal |\n"
+          TABLE+="|------|--------------|------|----------|------------|\n"
+          
+          IFS=',' read -ra ENTRIES <<< "$ANALYSIS"
+          for entry in "${ENTRIES[@]}"; do
+            FILEPATH=$(echo "$entry" | cut -d'=' -f1)
+            URL=$(echo "$entry" | cut -d'=' -f2-)
+            FILENAME=$(basename "$FILEPATH")
+            
+            if [ -f "$FILEPATH" ]; then
+              SIZE_BYTES=$(stat -c%s "$FILEPATH" 2>/dev/null || stat -f%z "$FILEPATH" 2>/dev/null || echo "0")
+              SIZE_MB=$(echo "scale=2; $SIZE_BYTES / 1048576" | bc)
+              SIZE="${SIZE_MB} MB"
+            else
+              SIZE="N/A"
+            fi
+            
+            TYPE="Debug"
+            if [[ "$FILENAME" == *"-release"* ]]; then
+              TYPE="Release"
+            fi
+            
+            ARCH="universal"
+            if [[ "$FILENAME" == *"arm64-v8a"* ]]; then ARCH="arm64-v8a"; fi
+            if [[ "$FILENAME" == *"armeabi-v7a"* ]]; then ARCH="armeabi-v7a"; fi
+            if [[ "$FILENAME" == *"x86_64"* ]]; then ARCH="x86_64"; fi
+            if [[ "$FILENAME" == *"x86"* && "$FILENAME" != *"x86_64"* ]]; then ARCH="x86"; fi
+            
+            DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}/${FILENAME}"
+            
+            TABLE+="| $TYPE | $ARCH | $SIZE | [Download]($DOWNLOAD_URL) | [Scan]($URL) |\n"
+          done
+          
+          echo "table<<EOF" >> $GITHUB_OUTPUT
+          echo -e "$TABLE" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Create Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: "v${{ steps.version.outputs.version }}"
+          name: "Build ${{ steps.version.outputs.version }}"
+          body: |
+            > [!WARNING]
+            > **UNSTABLE PRE-RELEASE**
+            >
+            > This build is currently unstable and likely contains bugs.
+            >
+            > **Critical Notice**:
+            > * Experimental features may not function as intended.
+            > * Please immediately report any issues on the [GitHub Repository](https://github.com/KonaBess-Next/KonaBess-Next/issues).
+
+            ## Build Information
+            
+            | Property | Value |
+            |----------|-------|
+            | Version | `${{ steps.version.outputs.version }}` |
+            | Branch | `${{ github.ref_name }}` |
+            | Commit | [`${{ github.sha }}`](https://github.com/${{ github.repository }}/commit/${{ github.sha }}) |
+            
+            ---
+            
+            ## Changelog
+            
+            ${{ steps.changelog.outputs.changelog }}
+            
+            ---
+            
+            ## Downloads and Security Scan
+            
+            ${{ steps.vt_parsed.outputs.table }}
+            
+            ---
+            
+            Built automatically by GitHub Actions
+          draft: false
+          prerelease: true
+          files: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-artifacts
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/*.apk
+          retention-days: 90
+          if-no-files-found: ignore
+
+      - name: Cleanup Keystore
+        if: always()
+        run: rm -f ${{ github.workspace }}/keystore.jks
